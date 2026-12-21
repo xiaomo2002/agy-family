@@ -1,0 +1,112 @@
+name: Update agy-family from upstream
+
+on:
+  schedule:
+    - cron: '17 20 * * *' # 04:17 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agy-family-upstream-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'xiaomo2002/agy-family' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+      tag: ${{ steps.merge.outputs.tag }}
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Find and stage latest stable upstream release
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/xy-tuoren/agy-family/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags https://github.com/xy-tuoren/agy-family.git "refs/tags/$tag"
+          upstream=$(git rev-parse 'FETCH_HEAD^{commit}')
+          base=$(git rev-parse HEAD)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Latest stable release: $tag"
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-commit --no-ff "$upstream"
+          # Do not import upstream automation (publishing workflows, permissions, etc.).
+          git restore --source=HEAD --staged --worktree -- .github/workflows/
+          # Stop if the production configuration or already-applied migrations change.
+          git diff --cached --exit-code -- wrangler.jsonc
+          if git diff --cached --name-status -- packages/worker/migrations/ | grep -v '^A[[:space:]]' ; then
+            echo "::error::Existing D1 migrations changed; review required."
+            exit 1
+          fi
+          # Require review for potentially destructive new SQL migrations.
+          while IFS= read -r file; do
+            if grep -Eiq '\b(DROP[[:space:]]+(TABLE|COLUMN)|DELETE[[:space:]]+FROM|TRUNCATE|REPLACE[[:space:]]+INTO)\b' "$file"; then
+              echo "::error::Potentially destructive migration: $file"
+              exit 1
+            fi
+          done < <(git diff --cached --name-only --diff-filter=A -- packages/worker/migrations/)
+          node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json","utf8")); if(p.scripts.deploy!=="npx wrangler d1 migrations apply DB --remote && npx wrangler deploy") throw Error("Production deploy command changed");'
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Verify package versions and run tests
+        run: |
+          npm run version:check
+          npm test
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Publish only the tested tree
+        shell: bash
+        env:
+          BASE: ${{ needs.verify.outputs.base }}
+          UPSTREAM: ${{ needs.verify.outputs.upstream }}
+          TREE: ${{ needs.verify.outputs.tree }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/xy-tuoren/agy-family.git "refs/tags/$TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$UPSTREAM"
+          git merge --no-commit --no-ff "$UPSTREAM"
+          git restore --source=HEAD --staged --worktree -- .github/workflows/
+          test "$(git write-tree)" = "$TREE"
+          git commit -m "chore: sync upstream ${TAG}"
+          # Existing Cloudflare Workers Builds integration deploys main on push.
+          git push origin HEAD:main
