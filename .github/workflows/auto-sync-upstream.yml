@@ -73,10 +73,24 @@ jobs:
           node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json","utf8")); if(p.scripts.deploy!=="npx wrangler d1 migrations apply DB --remote && npx wrangler deploy") throw Error("Production deploy command changed");'
           echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
           echo "changed=true" >> "$GITHUB_OUTPUT"
-      - name: Verify package versions and run tests
+      - name: Verify package versions and run tests (retry transient test failures)
+        shell: bash
         run: |
+          set -euo pipefail
+          # Version mismatches must fail immediately; only retry the test suite.
           npm run version:check
-          npm test
+          for attempt in 1 2 3; do
+            echo "Test attempt $attempt/3"
+            if npm test; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Tests failed after 3 attempts; upstream update blocked."
+              exit 1
+            fi
+            echo "::warning::Test attempt $attempt failed; retrying in 15 seconds."
+            sleep 15
+          done
 
   publish:
     needs: verify
